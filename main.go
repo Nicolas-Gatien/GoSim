@@ -71,7 +71,7 @@ func SplitSection(points []Vector2, axis string) Node {
 		log.Fatal(axis)
 	}
 
-	middle := points[int(math.Round(float64(len(points))/2.0))-1]
+	middle := points[(len(points)-1)/2]
 	side1 := []Vector2{}
 	side2 := []Vector2{}
 
@@ -210,7 +210,7 @@ func (g *Game) Update() error {
 		}
 
 		targetPosition := FindNearestPosition(knight.position, coinTree)
-
+		fmt.Println(Distance(targetPosition, knight.position))
 		if knight.lifetime > 480 {
 			knightKillIndices = append(knightKillIndices, i)
 		}
