@@ -6,6 +6,8 @@ import (
 	"log"
 	"math"
 	"math/rand"
+	"slices"
+	"sort"
 	"time"
 
 	"github.com/hajimehoshi/ebiten/v2"
@@ -16,13 +18,18 @@ type Vector2 struct {
 	x, y float64
 }
 
-type Star struct {
+type Coin struct {
 	position Vector2
+}
+
+type Slime struct {
+	position Vector2
+	lifetime float64
 }
 
 type Knight struct {
 	position    Vector2
-	nearestStar Star
+	nearestCoin Coin
 	movingLeft  bool
 	lifetime    float64
 	moveSpeed   float64
@@ -31,14 +38,129 @@ type Knight struct {
 
 type Game struct {
 	KNIGHT_IMAGE *ebiten.Image
-	STAR_IMAGE   *ebiten.Image
-	stars        []Star
+	COIN_IMAGE   *ebiten.Image
+	SLIME_IMAGE  *ebiten.Image
+	coins        []Vector2
 	knights      []Knight
+	slimes       []Slime
 	timestamp    int
 }
 
 const GameWidth = 320
 const GameHeight = 240
+
+type Node struct {
+	position Vector2
+	side1    []Vector2
+	side2    []Vector2
+	node1    *Node
+	node2    *Node
+}
+
+func SplitSection(points []Vector2, axis string) Node {
+	switch axis {
+	case "x":
+		sort.Slice(points, func(i, j int) bool {
+			return points[i].x < points[j].x
+		})
+	case "y":
+		sort.Slice(points, func(i, j int) bool {
+			return points[i].y < points[j].y
+		})
+	default:
+		log.Fatal(axis)
+	}
+
+	middle := points[int(math.Round(float64(len(points))/2.0))-1]
+	side1 := []Vector2{}
+	side2 := []Vector2{}
+
+	for _, point := range points {
+		switch axis {
+		case "x":
+			if point.x < middle.x {
+				side1 = append(side1, point)
+			}
+			if point.x > middle.x {
+				side2 = append(side2, point)
+			}
+		case "y":
+			if point.y < middle.y {
+				side1 = append(side1, point)
+			}
+			if point.y > middle.y {
+				side2 = append(side2, point)
+			}
+		default:
+			log.Fatal(axis)
+		}
+	}
+
+	return Node{
+		position: middle,
+		side1:    side1,
+		side2:    side2,
+	}
+}
+
+func CreateChildren(root Node, axis string) Node {
+	newAxis := "y"
+	if axis == "y" {
+		newAxis = "x"
+	}
+
+	if len(root.side1) > 0 {
+		node1 := SplitSection(root.side1, axis)
+		node1 = CreateChildren(node1, newAxis)
+		root.node1 = &node1
+	}
+	if len(root.side2) > 0 {
+		node2 := SplitSection(root.side2, axis)
+		node2 = CreateChildren(node2, newAxis)
+		root.node2 = &node2
+	}
+	return root
+}
+
+func BuildTree(points []Vector2) Node {
+	sort.Slice(points, func(i, j int) bool {
+		return points[i].x < points[j].x
+	})
+
+	root := SplitSection(points, "x")
+	root = CreateChildren(root, "y")
+
+	return root
+}
+
+func FindNearestPosition(target Vector2, tree Node) Vector2 {
+	distance1 := Distance(target, tree.node1.position)
+	distance2 := Distance(target, tree.node2.position)
+
+	if distance1 < distance2 {
+		if tree.node1.node1 != nil {
+			return FindNearestPosition(target, *tree.node1)
+		}
+		return tree.node1.position
+	} else {
+		if tree.node2.node1 != nil {
+			return FindNearestPosition(target, *tree.node2)
+		}
+		return tree.node2.position
+	}
+}
+
+func RemoveDuplicate[T comparable](sliceList []T) []T {
+	allKeys := make(map[T]bool)
+	list := []T{}
+	for _, item := range sliceList {
+		if _, value := allKeys[item]; !value {
+			allKeys[item] = true
+			list = append(list, item)
+		}
+	}
+	return list
+}
 
 func Distance(pos1 Vector2, pos2 Vector2) float64 {
 	distance := math.Sqrt(math.Pow((pos2.x-pos1.x), 2) + math.Pow((pos2.y-pos1.y), 2))
@@ -65,38 +187,29 @@ func JitterPosition(position Vector2, intensity float64) Vector2 {
 }
 
 func (g *Game) Update() error {
-	random := rand.New(rand.NewSource(time.Now().UnixNano()))
+	//random := rand.New(rand.NewSource(time.Now().UnixNano()))
 	g.timestamp += 1
 
-	if math.Remainder(float64(g.timestamp), 6.0) == 0.0 {
-		g.stars = append(g.stars, Star{position: RandomPosition()})
+	coinTree := BuildTree(g.coins)
+
+	if math.Remainder(float64(g.timestamp), 1.0) == 0.0 {
+		g.coins = append(g.coins, RandomPosition())
 	}
 
-	for i, star := range g.stars {
-		g.stars[i].position = JitterPosition(star.position, 0.1)
+	for i, coin := range g.coins {
+		g.coins[i] = JitterPosition(coin, 0.1)
 	}
 
 	knightKillIndices := make([]int, 0)
 	for i, knight := range g.knights {
 		g.knights[i].lifetime += 1 + (knight.moveSpeed * knight.moveSpeed) + math.Abs(knight.sightRange/90)
 
-		if len(g.stars) == 0 {
+		if len(g.coins) == 0 {
 			g.knights[i].position = JitterPosition(knight.position, knight.moveSpeed)
 			continue
 		}
 
-		minDistance := Distance(g.stars[0].position, knight.position)
-		closestStar := &g.stars[0]
-		starIndex := 0
-
-		for i, star := range g.stars {
-			currentDistance := Distance(star.position, knight.position)
-			if currentDistance < minDistance {
-				closestStar = &star
-				minDistance = currentDistance
-				starIndex = i
-			}
-		}
+		targetPosition := FindNearestPosition(knight.position, coinTree)
 
 		if knight.lifetime > 480 {
 			knightKillIndices = append(knightKillIndices, i)
@@ -107,12 +220,12 @@ func (g *Game) Update() error {
 			continue
 		}
 
-		if minDistance > knight.sightRange {
+		if Distance(knight.position, targetPosition) > knight.sightRange {
 			g.knights[i].position = JitterPosition(knight.position, knight.moveSpeed)
 			continue
 		}
 
-		if closestStar.position.x <= knight.position.x {
+		if targetPosition.x <= knight.position.x {
 			g.knights[i].position.x -= knight.moveSpeed
 			g.knights[i].movingLeft = true
 		} else {
@@ -120,18 +233,18 @@ func (g *Game) Update() error {
 			g.knights[i].movingLeft = false
 		}
 
-		if closestStar.position.y <= knight.position.y {
+		if targetPosition.y <= knight.position.y {
 			g.knights[i].position.y -= knight.moveSpeed
 		} else {
 			g.knights[i].position.y += knight.moveSpeed
 		}
 
-		if minDistance <= 4 {
-			g.stars[starIndex] = g.stars[len(g.stars)-1]
-			if len(g.stars) == 1 {
-				g.stars = nil
+		/*if minDistance <= 4 {
+			g.coins[starIndex] = g.coins[len(g.coins)-1]
+			if len(g.coins) == 1 {
+				g.coins = nil
 			} else {
-				g.stars = g.stars[:len(g.stars)-1]
+				g.coins = g.coins[:len(g.coins)-1]
 			}
 
 			g.knights[i].lifetime -= 90
@@ -145,10 +258,50 @@ func (g *Game) Update() error {
 				})
 			}
 
-		}
+		}*/
 
 	}
 
+	/*slimeKillIndices := make([]int, 0)
+	for i, slime := range g.slimes {
+		g.slimes[i].lifetime += 1
+
+		if len(g.knights) == 0 {
+			g.slimes[i].position = JitterPosition(slime.position, 1)
+			continue
+		}
+
+		minDistance := Distance(g.knights[0].position, slime.position)
+		knightIndex := 0
+
+		for i, knight := range g.knights {
+			currentDistance := Distance(knight.position, slime.position)
+			if currentDistance < minDistance {
+				minDistance = currentDistance
+				knightIndex = i
+			}
+		}
+
+		if g.knights[knightIndex].position.x <= slime.position.x {
+			g.slimes[i].position.x -= 0.2
+		} else {
+			g.slimes[i].position.x += 0.2
+		}
+
+		if g.knights[knightIndex].position.y <= slime.position.y {
+			g.slimes[i].position.y -= 0.2
+		} else {
+			g.slimes[i].position.y += 0.2
+		}
+
+		if minDistance < 3 {
+			g.slimes = append(g.slimes, Slime{position: slime.position})
+			knightKillIndices = append(knightKillIndices, knightIndex)
+		}
+
+	}*/
+	knightKillIndices = RemoveDuplicate(knightKillIndices)
+	slices.Sort(knightKillIndices)
 	for i := 0; i < len(knightKillIndices); i++ {
 		// knight kill index 38, 71, knights array size is 71.
 		// 38 is removed, size becomes 70, and the second index is out of range
@@ -159,16 +312,27 @@ func (g *Game) Update() error {
 			knightKillIndices[j] -= 1
 		}
 	}
+	/*
+		for i := 0; i < len(slimeKillIndices); i++ {
+			// knight kill index 38, 71, knights array size is 71.
+			// 38 is removed, size becomes 70, and the second index is out of range
+			g.slimes[slimeKillIndices[i]] = g.slimes[len(g.slimes)-1]
+			g.slimes[len(g.slimes)-1] = Slime{}
+			g.slimes = g.slimes[:len(g.slimes)-1]
+			for j := 0; j < len(slimeKillIndices); j++ {
+				slimeKillIndices[j] -= 1
+			}
+		}*/
 
 	return nil
 }
 
 func (g *Game) Draw(screen *ebiten.Image) {
 	screen.Fill(color.White)
-	for _, star := range g.stars {
+	for _, coin := range g.coins {
 		opts := ebiten.DrawImageOptions{}
-		opts.GeoM.Translate(star.position.x-float64(g.STAR_IMAGE.Bounds().Dx()/2), star.position.y-float64(g.STAR_IMAGE.Bounds().Dy()/2))
-		screen.DrawImage(g.STAR_IMAGE, &opts)
+		opts.GeoM.Translate(coin.x-float64(g.COIN_IMAGE.Bounds().Dx()/2), coin.y-float64(g.COIN_IMAGE.Bounds().Dy()/2))
+		screen.DrawImage(g.COIN_IMAGE, &opts)
 	}
 
 	speedSum := 0.0
@@ -176,7 +340,7 @@ func (g *Game) Draw(screen *ebiten.Image) {
 
 	for _, knight := range g.knights {
 		opts := ebiten.DrawImageOptions{}
-		if knight.movingLeft == true {
+		if knight.movingLeft {
 			opts.GeoM.Scale(-1, 1)
 			opts.GeoM.Translate(8, 0)
 		}
@@ -186,6 +350,12 @@ func (g *Game) Draw(screen *ebiten.Image) {
 		//ebitenutil.DebugPrintAt(screen, fmt.Sprint(math.Round(knight.lifetime)), int(knight.position.x), int(knight.position.y-16))
 		speedSum += knight.moveSpeed
 		sightSum += knight.sightRange
+	}
+
+	for _, slime := range g.slimes {
+		opts := ebiten.DrawImageOptions{}
+		opts.GeoM.Translate(slime.position.x-float64(g.SLIME_IMAGE.Bounds().Dx()/2), slime.position.y-float64(g.SLIME_IMAGE.Bounds().Dy()/2))
+		screen.DrawImage(g.SLIME_IMAGE, &opts)
 	}
 	ebitenutil.DebugPrintAt(screen, "Speed "+fmt.Sprint(speedSum/float64(len(g.knights))), 5, 5)
 	ebitenutil.DebugPrintAt(screen, "Sight "+fmt.Sprint(sightSum/float64(len(g.knights))), 5, 16)
@@ -208,22 +378,25 @@ func main() {
 		log.Fatal(err)
 	}
 
-	starImage, _, err := ebitenutil.NewImageFromFile("coin.png")
+	coinImage, _, err := ebitenutil.NewImageFromFile("coin.png")
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	numOfStars := 100
-	stars := make([]Star, numOfStars)
-	for i := 0; i < numOfStars; i++ {
-		stars[i] = Star{
-			position: RandomPosition(),
-		}
+	slimeImage, _, err := ebitenutil.NewImageFromFile("slime.png")
+	if err != nil {
+		log.Fatal(err)
 	}
 
-	numOfKnights := 100
-	knights := make([]Knight, numOfKnights)
-	for i := 0; i < numOfKnights; i++ {
+	startingCoins := 100
+	coins := make([]Vector2, startingCoins)
+	for i := 0; i < startingCoins; i++ {
+		coins[i] = RandomPosition()
+	}
+
+	startingKnights := 100
+	knights := make([]Knight, startingKnights)
+	for i := 0; i < startingKnights; i++ {
 		knights[i] = Knight{
 			position:   RandomPosition(),
 			moveSpeed:  0.5 + random.Float64() - random.Float64(),
@@ -231,7 +404,22 @@ func main() {
 		}
 	}
 
-	if err := ebiten.RunGame(&Game{KNIGHT_IMAGE: knightImage, STAR_IMAGE: starImage, stars: stars, knights: knights}); err != nil {
+	startingSlimes := 10
+	slimes := make([]Slime, startingSlimes)
+	for i := 0; i < startingSlimes; i++ {
+		slimes[i] = Slime{
+			position: RandomPosition(),
+		}
+	}
+
+	if err := ebiten.RunGame(&Game{
+		KNIGHT_IMAGE: knightImage,
+		COIN_IMAGE:   coinImage,
+		SLIME_IMAGE:  slimeImage,
+		coins:        coins,
+		knights:      knights,
+		slimes:       slimes,
+	}); err != nil {
 		log.Fatal(err)
 	}
 }
